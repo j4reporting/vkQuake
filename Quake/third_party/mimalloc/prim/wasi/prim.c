@@ -8,12 +8,27 @@ terms of the MIT license. A copy of the license can be found in the file
 // This file is included in `src/prim/prim.c`
 
 #include "mimalloc.h"
-#include "mimalloc/internal.h"
-#include "mimalloc/prim.h"
+#include "mimalloc/prim/prim.h"
+#include "mimalloc/prim/os.h"
+#include "mimalloc/util/libc.h"
+#include "mimalloc/heap/process.h"
+#include "mimalloc/util/options.h"
 
 #include <stdio.h>   // fputs
 #include <stdlib.h>  // getenv
-#include <unistd.h>  // sbrk, sleep
+#include <string.h>  // memcpy
+#include <unistd.h>  // sbrk, sleep, getentropy
+#include <wasi/api.h>
+
+// With the malloc override on preview 2/3 we define `cabi_realloc` (see below). Within it, calling
+// imported functions traps; this is used to avoid such calls (output, clock, random).
+#if defined(MI_MALLOC_OVERRIDE) && (defined(__wasip2__) || defined(__wasip3__))
+#define MI_WASI_CABI  1
+static bool mi_wasi_in_cabi;  // = false
+#define mi_wasi_no_imports()  (mi_wasi_in_cabi)
+#else
+#define mi_wasi_no_imports()  (false)
+#endif
 
 //---------------------------------------------
 // Initialize
@@ -25,6 +40,7 @@ void _mi_prim_mem_init( mi_os_mem_config_t* config ) {
   config->has_overcommit = false;
   config->has_partial_free = false;
   config->has_virtual_reserve = false;
+  config->has_reset = false;
 }
 
 //---------------------------------------------
@@ -53,14 +69,14 @@ int _mi_prim_free(void* addr, size_t size ) {
   }
 #elif defined(__wasi__)
   static void* mi_memory_grow( size_t size ) {
-    size_t base = (size > 0 ? __builtin_wasm_memory_grow(0,_mi_divide_up(size, _mi_os_page_size()))
+    size_t base = (size > 0 ? __builtin_wasm_memory_grow(0,mi_divide_up(size, _mi_os_page_size()))
                             : __builtin_wasm_memory_size(0));
     if (base == SIZE_MAX) return NULL;
     return (void*)(base * _mi_os_page_size());
   }
 #endif
 
-#if defined(MI_USE_PTHREADS)
+#if MI_USE_PTHREADS
 static pthread_mutex_t mi_theap_grow_mutex = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
@@ -68,11 +84,11 @@ static void* mi_prim_mem_grow(size_t size, size_t try_alignment) {
   void* p = NULL;
   if (try_alignment <= 1) {
     // `sbrk` is not thread safe in general so try to protect it (we could skip this on WASM but leave it in for now)
-    #if defined(MI_USE_PTHREADS)
+    #if MI_USE_PTHREADS
     pthread_mutex_lock(&mi_theap_grow_mutex);
     #endif
     p = mi_memory_grow(size);
-    #if defined(MI_USE_PTHREADS)
+    #if MI_USE_PTHREADS
     pthread_mutex_unlock(&mi_theap_grow_mutex);
     #endif
   }
@@ -82,22 +98,22 @@ static void* mi_prim_mem_grow(size_t size, size_t try_alignment) {
     // to allocate aligned use a lock to try to avoid thread interaction
     // between getting the current size and actual allocation
     // (also, `sbrk` is not thread safe in general)
-    #if defined(MI_USE_PTHREADS)
+    #if MI_USE_PTHREADS
     pthread_mutex_lock(&mi_theap_grow_mutex);
     #endif
     {
       void* current = mi_memory_grow(0);  // get current size
       if (current != NULL) {
-        void* aligned_current = _mi_align_up_ptr(current, try_alignment);  // and align from there to minimize wasted space
-        alloc_size = _mi_align_up( ((uint8_t*)aligned_current - (uint8_t*)current) + size, _mi_os_page_size());
+        void* aligned_current = mi_align_up_ptr(current, try_alignment);  // and align from there to minimize wasted space
+        alloc_size = mi_align_up( ((uint8_t*)aligned_current - (uint8_t*)current) + size, _mi_os_page_size());
         base = mi_memory_grow(alloc_size);
       }
     }
-    #if defined(MI_USE_PTHREADS)
+    #if MI_USE_PTHREADS
     pthread_mutex_unlock(&mi_theap_grow_mutex);
     #endif
     if (base != NULL) {
-      p = _mi_align_up_ptr(base, try_alignment);
+      p = mi_align_up_ptr(base, try_alignment);
       if ((uint8_t*)p + size > (uint8_t*)base + alloc_size) {
         // another thread used wasm_memory_grow/sbrk in-between and we do not have enough
         // space after alignment. Give up (and waste the space as we cannot shrink :-( )
@@ -113,7 +129,7 @@ static void* mi_prim_mem_grow(size_t size, size_t try_alignment) {
     return NULL;
   }
   */
-  mi_assert_internal( p == NULL || try_alignment == 0 || (uintptr_t)p % try_alignment == 0 );
+  mi_assert_internal( p == NULL || try_alignment == 0 || mi_addr(p) % try_alignment == 0 );
   return p;
 }
 
@@ -121,8 +137,8 @@ static void* mi_prim_mem_grow(size_t size, size_t try_alignment) {
 int _mi_prim_alloc(void* hint_addr, size_t size, size_t try_alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero, void** addr) {
   MI_UNUSED(allow_large); MI_UNUSED(commit); MI_UNUSED(hint_addr);
   *is_large = false;
-  *is_zero = false;
   *addr = mi_prim_mem_grow(size, try_alignment);
+  *is_zero = (*addr != NULL);  // memory.grow (and wasi-libc sbrk) always appends zero-initialized pages
   return (*addr != NULL ? 0 : ENOMEM);
 }
 
@@ -137,25 +153,31 @@ int _mi_prim_commit(void* addr, size_t size, bool* is_zero) {
   return 0;
 }
 
-int _mi_prim_decommit(void* addr, size_t size, bool* needs_recommit) {
+int _mi_prim_decommit(void* addr, size_t size, bool* needs_recommit, bool* is_zero) {
   MI_UNUSED(addr); MI_UNUSED(size);
   *needs_recommit = false;
+  *is_zero = false;
   return 0;
 }
 
-int _mi_prim_reset(void* addr, size_t size) {
-  MI_UNUSED(addr); MI_UNUSED(size);
+int _mi_prim_reset(void* addr, size_t size, bool eager) {
+  MI_UNUSED(addr); MI_UNUSED(size); MI_UNUSED(eager);
   return 0;
 }
 
-int _mi_prim_reuse(void* addr, size_t size) {
-  MI_UNUSED(addr); MI_UNUSED(size);
+int _mi_prim_guard(void* addr, size_t size, bool set_guard, bool is_committed) {
+  MI_UNUSED(addr); MI_UNUSED(size); MI_UNUSED(set_guard); MI_UNUSED(is_committed);
   return 0;
 }
 
-int _mi_prim_protect(void* addr, size_t size, bool protect) {
+int _mi_prim_protect(void* addr, size_t size, mi_protect_t protect) {
   MI_UNUSED(addr); MI_UNUSED(size); MI_UNUSED(protect);
   return 0;
+}
+
+int _mi_prim_remap_move(void* src, void* dst, size_t size) {
+  MI_UNUSED(src); MI_UNUSED(dst); MI_UNUSED(size);
+  return ENOTSUP;
 }
 
 
@@ -187,6 +209,9 @@ size_t _mi_prim_numa_node_count(void) {
 
 // low resolution timer
 static mi_msecs_t mi_prim_clock_now_lowres(void) {
+  #if !defined(_WASI_EMULATED_PROCESS_CLOCKS)
+  return 0;  // `clock` requires -D_WASI_EMULATED_PROCESS_CLOCKS -lwasi-emulated-process-clocks
+  #else
   const int64_t ticks = (int64_t)clock();
   #if !defined(CLOCKS_PER_SEC)
     return ticks;
@@ -201,9 +226,10 @@ static mi_msecs_t mi_prim_clock_now_lowres(void) {
       return ticks / ((mi_msecs_t)CLOCKS_PER_SEC / 1000);
     }
   #endif
+  #endif
 }
 
-mi_msecs_t _mi_prim_clock_now(void) {
+static mi_msecs_t mi_prim_clock_now(void) {
   #if defined(CLOCK_REALTIME) || defined(CLOCK_MONOTONIC)
     #ifdef CLOCK_MONOTONIC
     const clockid_t clockid = CLOCK_MONOTONIC;
@@ -216,6 +242,18 @@ mi_msecs_t _mi_prim_clock_now(void) {
     }
   #endif
   return mi_prim_clock_now_lowres();
+}
+
+mi_msecs_t _mi_prim_clock_now(void) {
+  #if MI_WASI_CABI
+  static mi_msecs_t last;  // returned when we cannot call the clock
+  if (!mi_wasi_no_imports()) {
+    last = mi_prim_clock_now();
+  }
+  return last;
+  #else
+  return mi_prim_clock_now();
+  #endif
 }
 
 
@@ -234,8 +272,30 @@ void _mi_prim_process_info(mi_process_info_t* pinfo)
 // Output
 //----------------------------------------------------------------
 
+// Write directly as `fputs` (and `write`) allocate on first use on preview 2 and later.
 void _mi_prim_out_stderr( const char* msg ) {
+  if (mi_wasi_no_imports()) return;  // output within `cabi_realloc` is dropped
+  #if defined(__WASI_ERRNO_SUCCESS)
+  __wasi_ciovec_t iov = { (const uint8_t*)msg, _mi_strlen(msg) };
+  __wasi_size_t written;
+  (void)__wasi_fd_write(2, &iov, 1, &written);
+  #elif defined(__wasip2__)
+  size_t len = _mi_strlen(msg);
+  stderr_own_output_stream_t out = stderr_get_stderr();
+  while (len > 0) {
+    const size_t n = (len > 4096 ? 4096 : len);  // max size of `blocking-write-and-flush`
+    wasip2_list_u8_t data = { (uint8_t*)msg, n };
+    streams_stream_error_t err;
+    if (!streams_method_output_stream_blocking_write_and_flush(streams_borrow_output_stream(out), &data, &err)) {
+      if (err.tag == STREAMS_STREAM_ERROR_LAST_OPERATION_FAILED) { io_error_error_drop_own(err.val.last_operation_failed); }
+      break;
+    }
+    msg += n; len -= n;
+  }
+  streams_output_stream_drop_own(out);
+  #else
   fputs(msg,stderr);
+  #endif
 }
 
 
@@ -243,23 +303,83 @@ void _mi_prim_out_stderr( const char* msg ) {
 // Environment
 //----------------------------------------------------------------
 
-int _mi_prim_getenv(const char* name, char* result, size_t result_size) {
-  // cannot call getenv() when still initializing the C runtime.
-  if (_mi_preloading()) return -1;  // error, try again later
-  const char* s = getenv(name);
-  if (s == NULL) {
-    // we check the upper case name too.
-    char buf[64+1];
-    size_t len = _mi_strnlen(name,sizeof(buf)-1);
-    for (size_t i = 0; i < len; i++) {
-      buf[i] = _mi_toupper(name[i]);
-    }
-    buf[len] = 0;
-    s = getenv(buf);
+#if defined(__WASI_ERRNO_SUCCESS)
+// WASI preview 1: `__wasi_environ_sizes_get` and `__wasi_environ_get` are available
+
+// Read the environment directly as `getenv` allocates on first use (which can recurse into the allocator).
+// A small environment is read into a stack buffer, while a large one is read once into memory from `memory.grow`.
+#define MI_WASI_ENV_BUF_SIZE  (4*MI_KiB)
+static uint8_t** mi_wasi_env_large;  // = NULL
+
+bool _mi_prim_env_visit(mi_env_visit_fun* visit, void* arg) {
+  __wasi_size_t count = 0;
+  __wasi_size_t size  = 0;
+  if (__wasi_environ_sizes_get(&count, &size) != 0) return false;
+  uint8_t* buf[MI_WASI_ENV_BUF_SIZE / sizeof(uint8_t*)];
+  uint8_t** env = buf;
+  const size_t env_size = (count + 1)*sizeof(uint8_t*) + size;
+  if (env_size <= sizeof(buf)) {
+    if (__wasi_environ_get(env, (uint8_t*)&env[count + 1]) != 0) return false;
   }
-  if (s == NULL || _mi_strnlen(s,result_size) >= result_size)  return 0; // not found
-  _mi_strlcpy(result, s, result_size);
-  return 1; // found
+  else if (mi_wasi_env_large != NULL) {
+    env = mi_wasi_env_large;
+  }
+  else {
+    env = (uint8_t**)mi_prim_mem_grow(mi_align_up(env_size, 64*MI_KiB), 0);  // the WASI environment does not change
+    if (env == NULL || __wasi_environ_get(env, (uint8_t*)&env[count + 1]) != 0) return false;
+    mi_wasi_env_large = env;
+  }
+  for (__wasi_size_t i = 0; i < count; i++) {
+    visit((const char*)env[i], arg);
+  }
+  return true;
+}
+
+#else
+// Later WASI versions: use the environment from wasi-libc (which reads it lazily on first use).
+#include <wasi/libc-environ.h>
+
+#if MI_WASI_CABI
+// With the malloc override, wasi-libc reads the environment through `cabi_realloc` (and thus allocates);
+// this is only possible once mimalloc is initialized: options read before that are pending and are
+// applied once the environment is ready (in a constructor that runs right after mimalloc is initialized).
+static bool mi_wasi_env_ready;  // = false
+
+__attribute__((constructor(41))) static void mi_wasi_env_init(void) {
+  __wasilibc_ensure_environ();
+  mi_wasi_env_ready = true;
+  _mi_options_init();
+  if (mi_option_is_enabled(mi_option_verbose)) { mi_options_print(); }
+}
+
+// We define `cabi_realloc` (overriding the weak one in wasi-libc) to know when we cannot call imports.
+__attribute__((__export_name__("cabi_realloc")))
+void* cabi_realloc(void* p, size_t old_size, size_t align, size_t new_size) {
+  MI_UNUSED(old_size);
+  if (new_size == 0) return (void*)align;
+  const bool in_cabi = mi_wasi_in_cabi;
+  mi_wasi_in_cabi = true;
+  void* q = realloc(p, new_size);
+  if (q == NULL) { _mi_fatal_error("out of memory in cabi_realloc (%zu bytes)\n", new_size); }  // returning NULL is not allowed
+  mi_wasi_in_cabi = in_cabi;
+  return q;
+}
+#else
+#define mi_wasi_env_ready  (true)
+#endif
+
+bool _mi_prim_env_visit(mi_env_visit_fun* visit, void* arg) {
+  if (!mi_wasi_env_ready) return false;  // try again later
+  char** env = __wasilibc_get_environ();
+  for (size_t i = 0; env != NULL && env[i] != NULL; i++) {  // (NULL after `clearenv`)
+    visit(env[i], arg);
+  }
+  return true;
+}
+#endif
+
+int _mi_prim_getenv(const char* name, char* result, size_t result_size) {
+  return _mi_prim_getenv_by_visit(name, result, result_size);
 }
 
 
@@ -268,7 +388,16 @@ int _mi_prim_getenv(const char* name, char* result, size_t result_size) {
 //----------------------------------------------------------------
 
 bool _mi_prim_random_buf(void* buf, size_t buf_len) {
-  return false;
+  #if defined(__wasip2__) || defined(__wasip3__)  // `getentropy` allocates on preview 2/3 so use get_random_u64 instead
+  if (mi_wasi_no_imports()) return false;
+  for (size_t ofs = 0; ofs < buf_len; ofs += sizeof(uint64_t)) {
+    const uint64_t r = random_get_random_u64();
+    memcpy((uint8_t*)buf + ofs, &r, (buf_len - ofs < sizeof(r) ? buf_len - ofs : sizeof(r)));
+  }
+  return true;
+  #else
+  return (getentropy(buf, buf_len) == 0);  // uses `random_get` (and buf_len <= 256)
+  #endif
 }
 
 
@@ -284,8 +413,12 @@ void _mi_prim_thread_done_auto_done(void) {
   // nothing
 }
 
-void _mi_prim_thread_associate_default_theap(mi_theap_t* theap) {
+void _mi_prim_thread_associate_default_theap(mi_ptr_signed(mi_theap_t) theap) {
   MI_UNUSED(theap);
+}
+
+void _mi_prim_thread_init(void) {
+  // nothing
 }
 
 bool _mi_prim_thread_is_in_threadpool(void) {
@@ -294,4 +427,8 @@ bool _mi_prim_thread_is_in_threadpool(void) {
 
 void _mi_prim_thread_yield(void) {
   sleep(0);
+}
+
+bool _mi_prim_process_is_killed(void) {
+  return false;
 }
